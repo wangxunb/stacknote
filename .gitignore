@@ -1,0 +1,22 @@
+node_modules/
+/dist/
+# 构建产物：由 build-release.sh 从 dist/ 复制生成，不提交
+# 用 * 而非目录名忽略内部文件，否则下面的否定规则对目录内文件无效，
+# .gitkeep 进不了仓库，clone 后 go:embed 找不到目录会直接编译失败。
+server/webembed/dist/*
+!server/webembed/dist/.gitkeep
+server/storage/
+server/data/
+data/
+release/config.env
+release/stacknote
+config.env
+.env
+# 生产配置模板在仓库里保留占位符版本；填写真实凭据后同样不允许入库
+deploy/production.env
+*.exe
+*.zip
+*.log
+*.tsbuildinfo
+.ai-memory/
+.workbuddy/
