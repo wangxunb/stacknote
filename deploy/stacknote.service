@@ -1,0 +1,23 @@
+[Unit]
+Description=StackNote single-binary tutorial site
+After=network.target mysqld.service
+
+[Service]
+Type=simple
+User=www
+Group=www
+WorkingDirectory=/www/wwwroot/stacknote
+ExecStart=/www/wwwroot/stacknote/stacknote
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/www/wwwroot/stacknote/data
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
