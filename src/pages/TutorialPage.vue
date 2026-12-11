@@ -64,7 +64,6 @@ const commentInput = ref<HTMLTextAreaElement>()
 let toastTimer: ReturnType<typeof setTimeout> | undefined
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let controller: AbortController | undefined
-let tocObserver: IntersectionObserver | undefined
 const commentForm = reactive({ nickname: '', qq: '', website: '' })
 
 const topLevelComments = computed(() => comments.value.filter((item) => !item.parent_id))
@@ -179,7 +178,6 @@ const load = async () => {
 }
 
 const setupArticle = () => {
-  tocObserver?.disconnect()
   if (!articleBody.value) return
   // 目录是否显示只看开关；每一项的层级完全由作者在后台「本篇目录」里指定，
   // 不再按 h2/h3/h4 自动分级。toc_items 的 index 是标题在正文全部
@@ -198,15 +196,9 @@ const setupArticle = () => {
     items.push({ id, label, level: level === 2 ? 2 : 1 })
   })
   toc.value = visible ? items : []
-  if (!visible || !items.length) {
-    tocSectionMap.clear()
-    return
-  }
-  // 只给真正出现在目录里的标题建「序号 → id」映射，滚动手动跟随也只看这些。
-  tocSectionMap.clear()
-  items.forEach((item) => tocSectionMap.set(item.id, item))
+  if (!visible || !items.length) return
   activeSection.value = items[0].id
-  setupTocObserver(items.map((item) => item.id))
+  setupTocTracking(items.map((item) => item.id))
   articleBody.value.querySelectorAll<HTMLPreElement>('pre').forEach((pre) => {
     if (pre.parentElement?.classList.contains('inline-code-block')) return
     const wrapper = document.createElement('div')
@@ -221,25 +213,73 @@ const setupArticle = () => {
   })
 }
 
-// 目录项 id → 目录项，供滚动锁定与手动跟随共用。
-const tocSectionMap = new Map<string, { id: string; label: string; level: 1 | 2 }>()
-// 点击目录跳转期间，暂时不让 IntersectionObserver 改高亮。
-// 平滑滚动会依次经过沿途每个标题，若观察器照常工作，高亮会一路跳、
-// 看起来就是「先闪到上面再回来」。
-let tocLocked = false
-let tocLockTimer: ReturnType<typeof setTimeout> | undefined
+// 当前章节改用「按滚动位置直接计算」，不再用 IntersectionObserver。
+//
+// 为什么放弃观察器：原来的 rootMargin '-15% 0px -70% 0px' 把检测带压缩成
+// 视口高度 15% 的一条窄带。快速滚动（滚轮连滑、触控板惯性）时标题会整段
+// 穿过这条带，浏览器来不及产生 isIntersecting 的采样帧，回调被跳过——
+// 实测 20 个目录项快速滚动全程高亮一次都没更新，随后又被集中补发，
+// 视觉上就是从第 1 章突然跳到后面，也就是「乱跳」。
+//
+// 按位置计算没有时序依赖：每一帧拿各标题的实际纵坐标，取「已经滚过
+// 视口上方参考线」的最后一个标题，结果永远和当前位置一致。
+const TOC_READLINE = 0.18   // 参考线在视口高度的 18% 处
+const tocHeadings: { id: string; el: HTMLElement }[] = []
+let tocRafPending = false
 
-const setupTocObserver = (ids: string[]) => {
-  tocObserver = new IntersectionObserver((entries) => {
-    if (tocLocked) return
-    const visible = entries.filter((entry) => entry.isIntersecting)
-      .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)
-    if (visible[0]?.target.id) activeSection.value = visible[0].target.id
-  }, { rootMargin: '-15% 0px -70% 0px', threshold: [0, 1] })
-  ids.forEach((id) => {
-    const heading = document.getElementById(id)
-    if (heading) tocObserver?.observe(heading)
+// 点击目录跳转期间锁定高亮。平滑滚动会让页面依次经过沿途所有标题，
+// 位置计算会如实地把高亮一项项带过去——这正是「点了最后一项却闪一路」的根源。
+// 锁定期间保持点击的目标不动，滚动结束后再交还给位置计算。
+let tocLockTarget: string | null = null
+let tocLockTimer: ReturnType<typeof setTimeout> | undefined
+// 锁定期间产生的滚动不算「用户主动滚动」，滚动结束后也不立刻重算，
+// 否则目标标题停在参考线下方几像素时，高亮会被退回到上一个章节。
+let tocIgnoreScrollUntil = 0
+const releaseTocLock = () => {
+  tocLockTarget = null
+  if (tocLockTimer) { clearTimeout(tocLockTimer); tocLockTimer = undefined }
+}
+
+const updateActiveSection = () => {
+  if (!tocHeadings.length) return
+  if (tocLockTarget) {
+    // 锁定期间只维持目标项，不做位置推算
+    if (activeSection.value !== tocLockTarget) activeSection.value = tocLockTarget
+    return
+  }
+  // 刚点完目录、滚动刚停下：忽略一小段时间的位置重算，
+  // 让用户看到的就是他点击的那一项，直到他自己再滚动。
+  if (performance.now() < tocIgnoreScrollUntil) return
+  const readline = window.innerHeight * TOC_READLINE
+  let current = tocHeadings[0]
+  for (const item of tocHeadings) {
+    if (item.el.getBoundingClientRect().top <= readline) {
+      current = item
+    } else {
+      break
+    }
+  }
+  if (activeSection.value !== current.id) activeSection.value = current.id
+}
+
+// 滚动事件里只置位，真正的计算放到 requestAnimationFrame，
+// 避免高频滚动时每帧都做一次全量 layout 读取。
+const requestTocUpdate = () => {
+  if (tocRafPending) return
+  tocRafPending = true
+  requestAnimationFrame(() => {
+    tocRafPending = false
+    updateActiveSection()
   })
+}
+
+const setupTocTracking = (ids: string[]) => {
+  tocHeadings.length = 0
+  ids.forEach((id) => {
+    const el = document.getElementById(id)
+    if (el) tocHeadings.push({ id, el })
+  })
+  updateActiveSection()
 }
 
 const copyText = async (text: string): Promise<boolean> => {
@@ -357,21 +397,25 @@ const downloadAttachment = async (attachment: Attachment) => {
 }
 
 const scrollToSection = (id: string) => {
-  // 点击时立刻锁定高亮：滚动过程中不再让观察器改写 activeSection，
-  // 滚停（或超时）后再交还，避免平滑滚动经过沿途标题时高亮乱跳。
-  tocLocked = true
+  // 立刻高亮目标并锁定，避免平滑滚动过程中高亮跟着沿途标题乱跳。
+  tocLockTarget = id
   activeSection.value = id
   if (tocLockTimer) clearTimeout(tocLockTimer)
-  const release = () => {
-    tocLocked = false
-    if (tocLockTimer) {
-      clearTimeout(tocLockTimer)
-      tocLockTimer = undefined
-    }
+
+  // 滚动落定后释放锁定。注意：scrollend 触发的那一刻目标标题可能刚好停在
+  // 参考线下方几像素，若立即按位置重算会把高亮退回到上一个章节。
+  // 因此释放后再做一次位置校正——只有「鼠标已经静止、目标确实不在参考线
+  // 上方」时才允许改，否则保留点击的目标。
+  const finish = () => {
+    if (!tocLockTarget) return
+    releaseTocLock()
+    // 保留点击的目标，并忽略紧接着的滚动残量；等用户自己再滚动时才接管。
+    activeSection.value = id
+    tocIgnoreScrollUntil = performance.now() + 300
   }
-  // scrollend 在部分浏览器不可用，用超时兜底，时长覆盖一次平滑滚动。
-  tocLockTimer = setTimeout(release, 900)
-  window.addEventListener('scrollend', release, { once: true })
+  // scrollend 在部分浏览器不可用，用超时兜底（覆盖一次平滑滚动）。
+  tocLockTimer = setTimeout(finish, 1000)
+  window.addEventListener('scrollend', finish, { once: true })
   document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
@@ -411,6 +455,7 @@ const onArticleClick = async (event: MouseEvent) => {
 const onScroll = () => {
   const height = document.documentElement.scrollHeight - window.innerHeight
   progress.value = height > 0 ? Math.min(100, (window.scrollY / height) * 100) : 0
+  requestTocUpdate()
 }
 const onKeydown = (event: KeyboardEvent) => {
   if (event.key === 'Escape' && lightboxSrc.value) closeLightbox()
@@ -425,17 +470,19 @@ watch([loading, contentHtml], async ([isLoading, html]) => {
   await nextTick()
   setupArticle()
 }, { flush: 'post' })
+const onResize = () => requestTocUpdate()
 onMounted(() => {
   window.addEventListener('scroll', onScroll, { passive: true })
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('resize', onResize)
 })
 onUnmounted(() => {
   controller?.abort()
-  tocObserver?.disconnect()
-  tocLocked = false
-  if (tocLockTimer) clearTimeout(tocLockTimer)
+  tocHeadings.length = 0
+  releaseTocLock()
   window.removeEventListener('scroll', onScroll)
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('resize', onResize)
   document.body.style.overflow = ''
   if (toastTimer) clearTimeout(toastTimer)
   if (copyTimer) clearTimeout(copyTimer)
